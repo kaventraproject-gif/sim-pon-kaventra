@@ -53,6 +53,18 @@ export default defineConfig(async ({ command }) => {
         : {}),
     },
     plugins: [
+      {
+  name: "simpon-native-mysql-driver",
+  enforce: "pre",
+  resolveId(source) {
+    if (
+      ["rsc", "ssr"].includes(this.environment.name) &&
+      source === "mysql2/promise"
+    ) {
+      return { id: source, external: true };
+    }
+  },
+},
       vinext(),
       sites({ mockAuth: !managedLinux }),
       connectorPreview(),
