@@ -1,4 +1,5 @@
-import { env } from 'cloudflare:workers';
+import { env, hostingerRequest, isHostingerOrigin } from '../../../lib/hostinger-runtime';
+import { readPondokState } from '../../../db/pondok-state';
 import { PDFDocument } from 'pdf-lib';
 import { identity } from '../../../lib/access';
 import { getAccount, accountCanSignIn } from '../../../lib/roles';
@@ -9,7 +10,7 @@ const key='reports/template-v1.json';
 const headers={'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'};
 const reply=(data:unknown,status=200)=>Response.json(data,{status,headers});
 async function context(req:Request){
- const row=await env.DB?.prepare('SELECT payload FROM pondok_state WHERE id=1').first<{payload:string}>();
+ req=hostingerRequest(req);const row=await readPondokState();
  if(!row)return null;
  const s=JSON.parse(row.payload),uid=await identity(req,s);
  if(!uid||!accountCanSignIn(s,uid))return null;
@@ -27,7 +28,7 @@ export async function GET(req:Request){
 }
 export async function POST(req:Request){
  try{
- if(await context(req)!=='Admin'||req.headers.get('origin')!==new URL(req.url).origin)return reply({error:'Akses admin diperlukan.'},403);
+ if(await context(req)!=='Admin'||!isHostingerOrigin(req))return reply({error:'Akses admin diperlukan.'},403);
  if(!env.BUCKET)return reply({error:'Penyimpanan template belum tersedia.'},503);
  const reader=req.body?.getReader(); if(!reader)return reply({error:'Data template diperlukan.'},400);
  const chunks=[];let size=0;

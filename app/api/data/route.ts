@@ -4,8 +4,9 @@ import {planScheduleImport} from '../../../lib/schedule-import';
 import { securityRecord } from '../../../lib/security-directory';
 import { roomNameKey, changeStudentRoom } from '../../../lib/room-management';
 import { guardianLoginDisplay, saveGuardianLogin, syncGuardianBiodata } from '../../../lib/student-guardian-login';
-import { env } from 'cloudflare:workers';
-import { identity, sessionToken, setCredential, digest, revokeSessions } from '../../../lib/access';
+import { env, hostingerRequest, isHostingerOrigin } from '../../../lib/hostinger-runtime';
+import { readPondokState, writePondokState } from '../../../db/pondok-state';
+import { identity, setCredential, digest, revokeSessions } from '../../../lib/access';
 import { accountDirectory, archivedAccounts, loginEmail, platformRequests, updateAccount } from '../../../lib/accounts';
 import { assignedClasses, classGuardianId, dashboardPath, delegatedInvitationRole, getAccount, guardianClasses } from '../../../lib/roles';
 import { overduePermissions, scopedData } from '../../../lib/data-scope';
@@ -18,35 +19,22 @@ import { guardianRosterUpdate } from '../../../lib/guardian-roster';
 import { applyClassRollover, archiveClassTerm, changeClassMember, planClassRollover } from '../../../lib/class-directory';
 import { isClassMember, initializeRollNumbers, nextRollNumber, duplicateRollNumber } from '../../../lib/classroom';
 import { canAttendClass, isInactiveStudent, updateStudentProfile } from '../../../lib/student-profile';
-import { initial } from '../../../lib/seed';
 export const dynamic = 'force-dynamic';
 const reply=(data:unknown,status=200)=>Response.json(data,{status,headers:{'Cache-Control':'no-store'}});
 export async function GET(req:Request){ return handle(req); }
 export async function POST(req:Request){ return handle(req); }
 async function handle(req:Request){
  try {
- const db=env.DB;if(!db)return reply({error:'Database belum terhubung'},503);
- const url=new URL(req.url); let uid=req.headers.get('oai-authenticated-user-id');
+ req=hostingerRequest(req);
+ const url=new URL(req.url);
  if(url.searchParams.has('token'))return reply({error:'Tautan absensi sudah dihentikan. Silakan masuk dengan akun Anda.'},410);
- let row=await db.prepare('SELECT revision,payload FROM pondok_state WHERE id=1').first<{revision:number,payload:string}>();
- if(!row&&(!uid||req.headers.get('x-simpon-public')==='1'))return reply({error:'Silakan login terlebih dahulu.'},401);
- if(!row){await db.prepare('INSERT OR IGNORE INTO pondok_state(id,revision,payload) VALUES(1,0,?)').bind(JSON.stringify(initial(uid!))).run();row=await db.prepare('SELECT revision,payload FROM pondok_state WHERE id=1').first<{revision:number,payload:string}>();}
- const s=JSON.parse(row!.payload); uid=await identity(req,s); if(!uid)return reply({error:'Silakan login terlebih dahulu.'},401); s.fans??=[];s.profiles??={};s.trash??=[];s.credentials??=[];s.sessions??=[]; const account=getAccount(s,uid), role=account?.role||'Belum terhubung', admin=role==='Admin';
+ const row=await readPondokState();
+ if(!row)return reply({error:'Database belum diimpor'},503);
+ const s=JSON.parse(row.payload); const uid=await identity(req,s); if(!uid)return reply({error:'Silakan login terlebih dahulu.'},401); s.fans??=[];s.profiles??={};s.trash??=[];s.credentials??=[];s.sessions??=[]; const account=getAccount(s,uid), role=account?.role||'Belum terhubung', admin=role==='Admin';
  if(account?.active===false)return reply({error:'Akun dinonaktifkan'},403);
  const security=role==='PIC Keamanan', classScope=assignedClasses(s,account);
  if(req.headers.get('x-simpon-public')==='1'&&admin)return reply({error:'Admin hanya melalui alamat admin terlindungi'},403);
  if(req.method==='GET'){
-  if(!account&&!sessionToken(req)&&req.headers.get('oai-authenticated-user-id')===uid&&
-      req.headers.get('x-simpon-public')!=='1'&&uid.length<=160){
-    const requests=platformRequests(s);
-    if(requests.length<200&&!requests.some((entry:any)=>entry.id===uid)){
-      let email='';
-      try { email=loginEmail(req.headers.get('oai-authenticated-user-email')); } catch {}
-      s.platformRequests=[{id:uid,email,requestedAt:new Date().toISOString()},...requests];
-      await db.prepare('UPDATE pondok_state SET payload=?,revision=revision+1 WHERE id=1 AND revision=?')
-        .bind(JSON.stringify(s),row!.revision).run();
-    }
-  }
   let data=structuredClone(s);
   if(!admin)data=scopedData(s,account,role);
   else {data.accounts=accountDirectory(s);data.archivedAccounts=archivedAccounts(s);data.accountInvitations=pendingInvitations(s);data.emailServiceReady=canSendAccountMail(env);}
@@ -92,11 +80,11 @@ async function handle(req:Request){
   }
   return reply({data,revision:row!.revision,role,dashboard:dashboardPath(role),userId:uid,authMethod:req.headers.get('cookie')?.includes('simpon_session=')?'password':req.headers.has('oai-authenticated-user-id')?'platform':'password'});
  }
- if(req.headers.get('origin')!==url.origin)return reply({error:'Origin tidak diizinkan'},403);
+ if(!isHostingerOrigin(req))return reply({error:'Origin tidak diizinkan'},403);
  const raw=await req.text();if(raw.length>1000000)return reply({error:'Permintaan terlalu besar'},413);
  let b:any;try{b=JSON.parse(raw);if(!b||typeof b!=='object'||Array.isArray(b))throw Error();}catch{return reply({error:'Permintaan tidak valid'},400);}if(b.revision!==row!.revision)return reply({error:'Data berubah. Muat ulang lalu ulangi perubahan.'},409);
  const operational=['Pengajar','PIC Keamanan'].includes(role);
- if(b.action==='profile'){const p=b.item;if(typeof p?.name!=='string'||!p.name.trim()||p.name.length>100||![90,100,110,125,140].includes(Number(p.fontScale)))return reply({error:'Profil tidak valid'},400);const photo=typeof p.photo==='string' ? p.photo : '';if(photo&&(!/^\/api\/photo\?id=[0-9a-f-]{36}$/.test(photo)&&photo!==s.profiles[uid]?.photo||!admin&&photo!==s.profiles[uid]?.photo))return reply({error:'URL foto tidak diizinkan'},400);s.profiles[uid]={name:p.name.trim(),photo,fontScale:Number(p.fontScale),reduceMotion:Boolean(p.reduceMotion),highContrast:Boolean(p.highContrast)};await save(db,s,row!.revision,uid,'Perbarui profil pribadi');return reply({ok:true});}
+ if(b.action==='profile'){const p=b.item;if(typeof p?.name!=='string'||!p.name.trim()||p.name.length>100||![90,100,110,125,140].includes(Number(p.fontScale)))return reply({error:'Profil tidak valid'},400);const photo=typeof p.photo==='string' ? p.photo : '';if(photo&&(!/^\/api\/photo\?id=[0-9a-f-]{36}$/.test(photo)&&photo!==s.profiles[uid]?.photo||!admin&&photo!==s.profiles[uid]?.photo))return reply({error:'URL foto tidak diizinkan'},400);s.profiles[uid]={name:p.name.trim(),photo,fontScale:Number(p.fontScale),reduceMotion:Boolean(p.reduceMotion),highContrast:Boolean(p.highContrast)};await save(s,row!.revision,uid,'Perbarui profil pribadi');return reply({ok:true});}
  if(!admin&&!operational)return reply({error:'Anda tidak memiliki izin untuk tindakan ini.'},403);
  if(b.action==='student_membership_status'){
   if(!admin)return reply({error:'Hanya admin dapat mengubah status santri.'},403);
@@ -112,7 +100,7 @@ async function handle(req:Request){
    return reply({error:'Ada status yang sudah berubah. Muat ulang dan pilih kembali.'},409);
   s.lastChange={collection:'students',changes:students.map((row:any)=>({studentId:row.id,before:row.status,after:status}))};
   for(const row of students)row.status=status;
-  await save(db,s,row!.revision,uid,'Ubah status keanggotaan santri',students.length===1?students[0].id:undefined);
+  await save(s,row!.revision,uid,'Ubah status keanggotaan santri',students.length===1?students[0].id:undefined);
   return reply({ok:true,changed:students.length});
  }
  if(b.action==='student_class_map_preview'||b.action==='student_class_map_save'){
@@ -133,7 +121,7 @@ async function handle(req:Request){
    }
    for(const id of new Set(matches.map(item=>item.classId)))initializeRollNumbers(s.students,id);
    s.lastChange={collection:'students',classMapping:matches.map(({studentId,classId})=>({studentId,classId}))};
-   await save(db,s,row!.revision,uid,'Petakan kelas santri '+category+' dari Excel');
+   await save(s,row!.revision,uid,'Petakan kelas santri '+category+' dari Excel');
   }
   return reply({ok:true,ready:matches.length,waiting,groups});
  }
@@ -147,7 +135,7 @@ async function handle(req:Request){
    for(const classId of new Set(planned.added.map(student=>student.classId).filter(Boolean)))
     initializeRollNumbers(s.students,classId);
    s.lastChange={collection:'students',imported:planned.added.map(student=>student.id)};
-   await save(db,s,row!.revision,uid,'Impor Data Induk Santri');
+   await save(s,row!.revision,uid,'Impor Data Induk Santri');
   }
   return reply({ok:true,...planned.report});
  }
@@ -158,7 +146,7 @@ async function handle(req:Request){
   if(b.action==='schedule_import_save'&&(planned.report.added||planned.report.corrected)){
    Object.assign(s,planned.next);
    s.lastChange={collection:'assignments',imported:[...new Set([...changes,...planned.report.accepted])]};
-   await save(db,s,row!.revision,uid,'Impor massal jadwal pengajar');
+   await save(s,row!.revision,uid,'Impor massal jadwal pengajar');
   }
   return reply({ok:true,...planned.report});
  }
@@ -172,7 +160,7 @@ async function handle(req:Request){
   if(b.action==='guardian_roster_save'){
    if(b.fingerprint!==fingerprint)return reply({error:'Daftar berubah. Periksa kembali sebelum menyimpan.'},409);
    s.guardianRoster=next;
-   await save(db,s,row!.revision,uid,'Impor relasi wali-santri');
+   await save(s,row!.revision,uid,'Impor relasi wali-santri');
   }
   return reply({ok:true,...summary,fingerprint});
  }
@@ -191,7 +179,7 @@ async function handle(req:Request){
    credential.email=email;
   }
   catch(error){return reply({error:(error as Error).message},400);}
-  await save(db,s,row!.revision,uid,'Aktifkan login email untuk akun sendiri');
+  await save(s,row!.revision,uid,'Aktifkan login email untuk akun sendiri');
   return reply({ok:true});
  }
  if(b.action==='background'){
@@ -202,7 +190,7 @@ async function handle(req:Request){
   if(background&&!await env.BUCKET?.head('photos/'+background.split('id=')[1]))
    return reply({error:'Gambar belum tersedia. Unggah kembali.'},400);
   s.settings.background=background;
-  await save(db,s,row!.revision,uid,'Ganti gambar background sistem');
+  await save(s,row!.revision,uid,'Ganti gambar background sistem');
   return reply({ok:true});
  }
  if(b.action==='security_save'){
@@ -225,7 +213,7 @@ async function handle(req:Request){
   if(previous)Object.assign(previous,item);
   else rows.push(item);
   if(linked)Object.assign(linked,{name:item.name,phone:item.phone,responsibility:item.responsibility});
-  await save(db,s,row!.revision,uid,'Simpan data petugas keamanan',item.id);
+  await save(s,row!.revision,uid,'Simpan data petugas keamanan',item.id);
   return reply({ok:true});
  }
  if(b.action==='room_transfer'){
@@ -239,7 +227,7 @@ async function handle(req:Request){
   changeStudentRoom(student,target.name);
   if(source.chief===student.name)source.chief='';
   s.lastChange={collection:'students',studentId:student.id,from:source.name,to:target.name};
-  await save(db,s,row!.revision,uid,'Pindahkan kamar santri');
+  await save(s,row!.revision,uid,'Pindahkan kamar santri');
   return reply({ok:true});
  }
  if(b.action==='academic_period_save'||b.action==='academic_period_activate'){
@@ -254,14 +242,14 @@ async function handle(req:Request){
      (start&&(!validDate(start)||!validDate(end)||start>end)))
     return reply({error:'Isi tanggal awal dan akhir yang valid, atau kosongkan keduanya.'},400);
    s.settings.reportPeriods={...s.settings.reportPeriods,[key]:{...s.settings.reportPeriods?.[key],start,end}};
-   await save(db,s,row!.revision,uid,'Simpan periode akademik');
+   await save(s,row!.revision,uid,'Simpan periode akademik');
   }else{
    if(!s.settings.reportPeriods?.[key]||key===termKey(s.settings)||s.classArchives?.[key]||
       s.grades.some((grade:{year:string;semester:string})=>termKey(grade)===key))
     return reply({error:'Pilih periode terdaftar yang belum memiliki arsip atau nilai.'},400);
    archiveClassTerm(s);
    Object.assign(s.settings,term);
-   await save(db,s,row!.revision,uid,'Aktifkan periode akademik');
+   await save(s,row!.revision,uid,'Aktifkan periode akademik');
   }
   return reply({ok:true});
  }
@@ -275,7 +263,7 @@ async function handle(req:Request){
   if(duplicateRollNumber(s.students,{...student,rollNumber}))return reply({error:'Nomor absen ini sudah dipakai di kelas tersebut.'},409);
   student.rollNumber=rollNumber;
   s.lastChange={collection:'students',studentId:student.id,fields:['rollNumber']};
-  await save(db,s,row!.revision,uid,'Ubah nomor absen kelas');
+  await save(s,row!.revision,uid,'Ubah nomor absen kelas');
   return reply({ok:true});
  }
  if(b.action==='class_member'||b.action==='class_rollover'){
@@ -285,7 +273,7 @@ async function handle(req:Request){
    const error=changeClassMember(s,b.item,date);
    if(error)return reply({error},400);
    s.lastChange={collection:'students',studentId:b.item.studentId,from:b.item.sourceId,to:b.item.destinationId};
-   await save(db,s,row!.revision,uid,'Ubah anggota kelas');
+   await save(s,row!.revision,uid,'Ubah anggota kelas');
    return reply({ok:true});
   }
   let plan;
@@ -295,7 +283,7 @@ async function handle(req:Request){
   applyClassRollover(s,plan,date);
   for(const classroom of s.classes)initializeRollNumbers(s.students,classroom.id);
   s.lastChange={collection:'classes',from,to:plan.target,promoted:plan.promoted,graduated:plan.graduated,staying:plan.staying};
-  await save(db,s,row!.revision,uid,'Simpan kenaikan kelas dan kelulusan');
+  await save(s,row!.revision,uid,'Simpan kenaikan kelas dan kelulusan');
   return reply({ok:true});
  }
  if(b.action==='report_signatures'){
@@ -306,7 +294,7 @@ async function handle(req:Request){
   const period=s.settings.reportPeriods?.[key]||{start:'',end:''};
   s.settings.reportSignatures=updates.signatures;
   s.settings.reportPeriods={...s.settings.reportPeriods,[key]:{...period,signatureDates:updates.signatureDates,signatureYears:{...period.signatureYears,...updates.signatureYears}}};
-  await save(db,s,row!.revision,uid,'Perbarui tanda tangan dan pengaturan cetak rapor');
+  await save(s,row!.revision,uid,'Perbarui tanda tangan dan pengaturan cetak rapor');
   return reply({ok:true});
  }
  if(b.action==='report_settings'){
@@ -320,7 +308,7 @@ async function handle(req:Request){
     return reply({error:'Periode absensi tidak valid.'},400);
   s.settings.reportTerms=reportTerms;
   s.settings.reportPeriods={...s.settings.reportPeriods,[termKey(s.settings)]:{...s.settings.reportPeriods?.[termKey(s.settings)],start:period.start,end:period.end,issueDate:period.issueDate}};
-  await save(db,s,row!.revision,uid,'Perbarui periode dan istilah rapor Arab');
+  await save(s,row!.revision,uid,'Perbarui periode dan istilah rapor Arab');
   return reply({ok:true});
  }
  if(['account_save','account_reset','account_status','account_delete','account_restore','account_purge','link_platform_account'].includes(b.action)||b.collection==='accounts'){
@@ -330,7 +318,7 @@ async function handle(req:Request){
   let result;
   try { result=await updateAccount(s,uid,b,b.collection==='accounts'); }
   catch(error){return reply({error:(error as Error).message},400);}
-  await save(db,s,row!.revision,uid,typeof result==='string'?result:result.action,target);
+  await save(s,row!.revision,uid,typeof result==='string'?result:result.action,target);
   return reply({ok:true,temporary:typeof result==='string'?undefined:result.temporary});
  }
  if (b.action==='save_conduct') {
@@ -351,7 +339,7 @@ async function handle(req:Request){
   if(before===grade)return reply({ok:true});
   student.reportConduct={...student.reportConduct,[term]:grade};
   s.lastChange={collection:'reportConduct',studentId:student.id,term,before,after:grade};
-  await save(db,s,row!.revision,uid,'Perbarui nilai akhlak',student.id);
+  await save(s,row!.revision,uid,'Perbarui nilai akhlak',student.id);
   return reply({ok:true});
  }
  if (['teacher_request','teacher_request_review','teacher_request_ack','teacher_request_response','teacher_request_change_substitute'].includes(b.action)) {
@@ -362,14 +350,14 @@ async function handle(req:Request){
   if (error) return reply({error},400);
   if(b.action==='teacher_request_change_substitute'){
    s.lastChange={collection:'teacherRequests',requestId:b.id,from:formerSubstitute,to:b.item.substituteId};
-   await save(db,s,row!.revision,uid,'Ganti calon pengajar pengganti');
+   await save(s,row!.revision,uid,'Ganti calon pengajar pengganti');
    return reply({ok:true});
   }
   if(b.action==='teacher_request_response'){
-   await save(db,s,row!.revision,uid,b.decision==='Terima'?'Terima permintaan pengganti':'Tolak permintaan pengganti');
+   await save(s,row!.revision,uid,b.decision==='Terima'?'Terima permintaan pengganti':'Tolak permintaan pengganti');
    return reply({ok:true});
   }
-  await save(db,s,row!.revision,uid,b.action==='teacher_request_ack'?'Konfirmasi penugasan pengganti':b.action==='teacher_request'?'Ajukan izin atau pengganti':'Tinjau pengajuan pengajar');
+  await save(s,row!.revision,uid,b.action==='teacher_request_ack'?'Konfirmasi penugasan pengganti':b.action==='teacher_request'?'Ajukan izin atau pengganti':'Tinjau pengajuan pengajar');
   return reply({ok:true});
  }
  if(b.action==='position_trip_edit'||b.action==='position_trip_archive'){
@@ -381,7 +369,7 @@ async function handle(req:Request){
    if('error' in result)return reply({error:result.error},400);
    s.positionEvents=result.next;
    s.lastChange={collection:'positionEvents',studentId:result.studentId,tripId:item.id};
-   await save(db,s,row!.revision,uid,'Perbarui transaksi keluar dan kembali');
+   await save(s,row!.revision,uid,'Perbarui transaksi keluar dan kembali');
   }else{
    const exit=events.find((event:import('../../../lib/operations').MovementRecord)=>event.id===item.id&&event.kind==='Keluar');
    if(!exit)return reply({error:'Transaksi keluar tidak ditemukan.'},404);
@@ -389,7 +377,7 @@ async function handle(req:Request){
    s.positionEvents=events.filter((event:import('../../../lib/operations').MovementRecord)=>!pair.some((row:import('../../../lib/operations').MovementRecord)=>row.id===event.id));
    s.trash.push({id:crypto.randomUUID(),date:new Date().toISOString(),collection:'positionEvents',studentIds:[],records:{positionEvents:pair}});
    s.lastChange={collection:'positionEvents',studentId:exit.studentId,tripId:exit.id};
-   await save(db,s,row!.revision,uid,'Arsipkan transaksi keluar dan kembali');
+   await save(s,row!.revision,uid,'Arsipkan transaksi keluar dan kembali');
   }
   return reply({ok:true});
  }
@@ -397,7 +385,7 @@ async function handle(req:Request){
   if ((!admin && !security)) return reply({error:'Hanya Admin dan PIC Keamanan dapat mencatat transaksi posisi.'},403);
   const error=recordMovement(s,b.action,b.item,uid,account?.name||s.profiles[uid]?.name||role);
   if (error) return reply({error},400);
-  await save(db,s,row!.revision,uid,b.action==='position_exit'?'Catat santri keluar':'Catat santri kembali');
+  await save(s,row!.revision,uid,b.action==='position_exit'?'Catat santri keluar':'Catat santri kembali');
   return reply({ok:true});
  }
  const collections=['students','teachers','classes','fans','subjects','assignments','attendance','teacherAttendance','grades','achievements','violations','positions','payments','accounts','holidays','rooms'];
@@ -410,11 +398,11 @@ async function handle(req:Request){
   if(!['Hadir','Izin','Sakit','Alfa','Dispensasi'].includes(item.status)||typeof item.note!=='string'||item.note.trim().length>1000)
    return reply({error:'Status atau catatan absensi tidak valid'},400);
   Object.assign(existing,{status:item.status,note:item.note.trim(),time:new Date().toISOString()});
-  await save(db,s,row!.revision,uid,'Koreksi absensi '+existing.id);
+  await save(s,row!.revision,uid,'Koreksi absensi '+existing.id);
   return reply({ok:true});
  }
- if(b.action==='attendance_batch'){if(!admin&&role!=='Pengajar'&&role!=='Wali Kelas')return reply({error:'Akses ditolak'},403);if(!Array.isArray(b.items)||!b.items.length||b.items.length>501)return reply({error:'Data absensi tidak valid'},400);for(const row of b.items){const k=row.collection,x=row.item,a=s.assignments.find((a:any)=>a.id===x?.assignmentId);if(!['attendance','teacherAttendance'].includes(k)||!a||!['Hadir','Izin','Sakit','Alfa','Dispensasi'].includes(x.status)||!/^\d{4}-\d{2}-\d{2}$/.test(x.date)||new Date(x.date+'T12:00:00Z').getUTCDay()!==a.day||s.holidays.some((h:any)=>h.date===x.date&&(h.classId==='all'||h.classId===a.classId)))return reply({error:'Jadwal atau status absensi tidak valid'},400);if(!admin&&((role!=='Pengajar'&&!classScope.includes(a.classId))||(role==='Pengajar'&&effectiveTeacher(s,a,x.date)!==account.teacherId)))return reply({error:'Di luar kewenangan'},403);const person=k==='attendance'?s.students.find((p:any)=>p.id===x.studentId&&p.classId===a.classId&&canAttendClass(p.status)):s.teachers.find((p:any)=>p.id===x.teacherId&&p.id===effectiveTeacher(s,a,x.date));if(!person)return reply({error:'Santri atau pengajar tidak sesuai kelas'},400);}for(const row of b.items){const k=row.collection,x=row.item,id=[k==='attendance'?x.studentId:x.teacherId,x.assignmentId,x.date].join(':'),item={...x,id,time:new Date().toISOString()},index=s[k].findIndex((v:any)=>v.id===id);if(index<0)s[k].push(item);else s[k][index]=item;}await save(db,s,row!.revision,uid,'Absensi pengajar dan santri sekaligus');return reply({ok:true});}
- if(b.action==='admin_invite'){if(!admin)return reply({error:'Akses ditolak'},403);const username=String(b.username||'').trim().toLowerCase();if(!/^[a-z0-9_.@+-]{3,100}$/.test(username))return reply({error:'Username tidak valid'},400);let c=s.credentials.find((x:any)=>x.username===username);if(c&&(c.hash||getAccount(s,c.uid)?.role!=='Admin'))return reply({error:'Akun sudah aktif'},400);const userId=c?.uid||'admin:'+crypto.randomUUID();if(!c){c={uid:userId,username,version:0};s.credentials.push(c)}const invite=crypto.randomUUID()+crypto.randomUUID();c.inviteHash=await digest(invite);c.inviteExpires=Date.now()+86400000;if(!s.accounts.some((x:any)=>x.userId===userId))s.accounts.push({id:crypto.randomUUID(),userId,name:username,role:'Admin',studentIds:[],classIds:[],active:true,createdAt:new Date().toISOString()});await save(db,s,row!.revision,uid,'Undang admin');return reply({url:url.origin+'/?setup='+invite,username});}
+ if(b.action==='attendance_batch'){if(!admin&&role!=='Pengajar'&&role!=='Wali Kelas')return reply({error:'Akses ditolak'},403);if(!Array.isArray(b.items)||!b.items.length||b.items.length>501)return reply({error:'Data absensi tidak valid'},400);for(const row of b.items){const k=row.collection,x=row.item,a=s.assignments.find((a:any)=>a.id===x?.assignmentId);if(!['attendance','teacherAttendance'].includes(k)||!a||!['Hadir','Izin','Sakit','Alfa','Dispensasi'].includes(x.status)||!/^\d{4}-\d{2}-\d{2}$/.test(x.date)||new Date(x.date+'T12:00:00Z').getUTCDay()!==a.day||s.holidays.some((h:any)=>h.date===x.date&&(h.classId==='all'||h.classId===a.classId)))return reply({error:'Jadwal atau status absensi tidak valid'},400);if(!admin&&((role!=='Pengajar'&&!classScope.includes(a.classId))||(role==='Pengajar'&&effectiveTeacher(s,a,x.date)!==account.teacherId)))return reply({error:'Di luar kewenangan'},403);const person=k==='attendance'?s.students.find((p:any)=>p.id===x.studentId&&p.classId===a.classId&&canAttendClass(p.status)):s.teachers.find((p:any)=>p.id===x.teacherId&&p.id===effectiveTeacher(s,a,x.date));if(!person)return reply({error:'Santri atau pengajar tidak sesuai kelas'},400);}for(const row of b.items){const k=row.collection,x=row.item,id=[k==='attendance'?x.studentId:x.teacherId,x.assignmentId,x.date].join(':'),item={...x,id,time:new Date().toISOString()},index=s[k].findIndex((v:any)=>v.id===id);if(index<0)s[k].push(item);else s[k][index]=item;}await save(s,row!.revision,uid,'Absensi pengajar dan santri sekaligus');return reply({ok:true});}
+ if(b.action==='admin_invite'){if(!admin)return reply({error:'Akses ditolak'},403);const username=String(b.username||'').trim().toLowerCase();if(!/^[a-z0-9_.@+-]{3,100}$/.test(username))return reply({error:'Username tidak valid'},400);let c=s.credentials.find((x:any)=>x.username===username);if(c&&(c.hash||getAccount(s,c.uid)?.role!=='Admin'))return reply({error:'Akun sudah aktif'},400);const userId=c?.uid||'admin:'+crypto.randomUUID();if(!c){c={uid:userId,username,version:0};s.credentials.push(c)}const invite=crypto.randomUUID()+crypto.randomUUID();c.inviteHash=await digest(invite);c.inviteExpires=Date.now()+86400000;if(!s.accounts.some((x:any)=>x.userId===userId))s.accounts.push({id:crypto.randomUUID(),userId,name:username,role:'Admin',studentIds:[],classIds:[],active:true,createdAt:new Date().toISOString()});await save(s,row!.revision,uid,'Undang admin');return reply({url:url.origin+'/?setup='+invite,username});}
  if(b.action==='delete'||b.action==='restore'){
  const securityArchive=security&&b.action==='delete'&&['positions','violations'].includes(b.collection);
  const teacherArchive=role==='Pengajar'&&b.action==='delete'&&['attendance','teacherAttendance'].includes(b.collection);
@@ -450,7 +438,7 @@ async function handle(req:Request){
  if(b.collection==='teachers'&&s.accounts.some((a:any)=>a.role==='Pengajar'&&!a.deletedAt&&ids.has(a.teacherId)))return reply({error:'Pengajar masih terhubung dengan akun'},400);if(b.collection==='teachers'&&s.grades.some((x:any)=>ids.has(x.teacherId)))return reply({error:'Pengajar masih dipakai nilai rapor'},400);if(b.collection==='rooms'&&s.students.some((x:any)=>records.rooms.some((r:any)=>r.name===x.room)))return reply({error:'Kamar masih memiliki anggota'},400);if(b.collection==='assignments')for(const k of ['attendance','teacherAttendance'])records[k]=s[k].filter((x:any)=>ids.has(x.assignmentId));if(b.collection==='students'){if(s.guardianRoster)s.guardianRoster=Object.fromEntries(Object.entries(s.guardianRoster)
   .map(([email,children]:any)=>[email,children.filter((id:string)=>!ids.has(id))]).filter(([,children])=>children.length));
   for(const classroom of s.classes)if(ids.has(classroom.leaderStudentId))classroom.leaderStudentId='';
-  for(const k of ['attendance','grades','payments','achievements','violations','positions'])records[k]=s[k].filter((x:any)=>ids.has(x.studentId));for(const c of s.credentials)if(s.accounts.some((a:any)=>a.userId===c.uid&&a.role==='Santri'&&a.studentIds?.some((id:string)=>ids.has(id))))c.disabled=true;for(const a of s.accounts)if(a.studentIds?.some((id:string)=>ids.has(id)))revokeSessions(s,a.userId)}for(const [k,rows] of Object.entries(records) as any){const remove=new Set(rows.map((x:any)=>x.id));s[k]=s[k].filter((x:any)=>!remove.has(x.id))}s.trash.push({id:crypto.randomUUID(),date:new Date().toISOString(),collection:b.collection,studentIds:b.collection==='students'?b.ids:[],records});}await save(db,s,row!.revision,uid,b.action==='delete'?'Hapus massal ke arsip':'Pulihkan data');return reply({ok:true});}
+  for(const k of ['attendance','grades','payments','achievements','violations','positions'])records[k]=s[k].filter((x:any)=>ids.has(x.studentId));for(const c of s.credentials)if(s.accounts.some((a:any)=>a.userId===c.uid&&a.role==='Santri'&&a.studentIds?.some((id:string)=>ids.has(id))))c.disabled=true;for(const a of s.accounts)if(a.studentIds?.some((id:string)=>ids.has(id)))revokeSessions(s,a.userId)}for(const [k,rows] of Object.entries(records) as any){const remove=new Set(rows.map((x:any)=>x.id));s[k]=s[k].filter((x:any)=>!remove.has(x.id))}s.trash.push({id:crypto.randomUUID(),date:new Date().toISOString(),collection:b.collection,studentIds:b.collection==='students'?b.ids:[],records});}await save(s,row!.revision,uid,b.action==='delete'?'Hapus massal ke arsip':'Pulihkan data');return reply({ok:true});}
  if(b.collection==='settings'){if(!admin)return reply({error:'Tidak diizinkan'},403);for(const k of ['name','pondok','admin','photo','year','semester'])if(typeof b.item[k]!=='string'||b.item[k].length>300000)return reply({error:'Pengaturan tidak valid'},400);if(termKey({year:String(b.item.year),semester:String(b.item.semester)})!==termKey(s.settings))archiveClassTerm(s);s.settings={...b.item, background:s.settings.background, reportTerms:s.settings.reportTerms, reportPeriods:s.settings.reportPeriods, reportSignatures:s.settings.reportSignatures, familyPositionVisible:b.item.familyPositionVisible===true || b.item.familyPositionVisible==='on'};}
  else {
  if(!collections.includes(b.collection))return reply({error:'Modul tidak valid'},400);
@@ -675,8 +663,8 @@ async function handle(req:Request){
  s.lastChange=JSON.parse(JSON.stringify({collection:b.collection,before,after:item},(key,value)=>key==='photo'&&value?'[foto diperbarui]':value));
  if(at<0)s[b.collection].push(item);else s[b.collection][at]=item;
  }
- await save(db,s,row!.revision,uid,b.action||`Simpan ${b.collection}`);return reply({ok:true});
+ await save(s,row!.revision,uid,b.action||`Simpan ${b.collection}`);return reply({ok:true});
  }catch(e:any){return reply({error:e.message==='conflict'?'Data berubah. Muat ulang dan ulangi.':'Permintaan gagal. Periksa koneksi dan coba lagi.'},e.message==='conflict'?409:500);}
 }
-async function save(db:D1Database,s:any,revision:number,uid:string,action:string,target?:string){s.audit.unshift({id:crypto.randomUUID(),actor:uid,target,date:new Date().toISOString(),action,change:s.lastChange||null});delete s.lastChange;s.audit=s.audit.slice(0,2000);const r=await db.prepare('UPDATE pondok_state SET payload=?,revision=revision+1 WHERE id=1 AND revision=?').bind(JSON.stringify(s),revision).run();if(!r.meta.changes)throw Error('conflict');}
+async function save(s:any,revision:number,uid:string,action:string,target?:string){s.audit.unshift({id:crypto.randomUUID(),actor:uid,target,date:new Date().toISOString(),action,change:s.lastChange||null});delete s.lastChange;s.audit=s.audit.slice(0,2000);if(!await writePondokState(s,revision))throw Error('conflict');}
 

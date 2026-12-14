@@ -1,5 +1,6 @@
 import { formatGuardianBirthPassword, isOldGuardianNik, legacyGuardianLogin, provisionGuardianLogin } from '../../../lib/student-guardian-login';
-import { env } from 'cloudflare:workers';
+import { env, hostingerRequest, isHostingerOrigin } from '../../../lib/hostinger-runtime';
+import { readPondokState, writePondokState } from '../../../db/pondok-state';
 import { canSendAccountMail, sendAccountMail, type AccountMail } from '../../../lib/account-mail';
 import { auditAccount as audit, lifecycleActions, updateLifecycle } from '../../../lib/account-lifecycle';
 import { identity, digest, setCredential, sessionToken, upgradePassword, verifyPassword } from '../../../lib/access';
@@ -11,7 +12,8 @@ const reply = (data: unknown, status = 200, cookie?: string) =>
   Response.json(data, { status, headers: { 'Cache-Control': 'no-store', ...(cookie ? { 'Set-Cookie': cookie } : {}) } });
 
 export async function POST(req: Request) {
-  if (req.headers.get('origin') !== new URL(req.url).origin) return reply({ error: 'Origin tidak diizinkan' }, 403);
+  req = hostingerRequest(req);
+  if (!isHostingerOrigin(req)) return reply({ error: 'Origin tidak diizinkan' }, 403);
   let body;
   try {
     const raw = await req.text();
@@ -23,13 +25,14 @@ export async function POST(req: Request) {
   }
   if(body.action==='forgot_password'||body.action==='reset_password')
     return reply({error:'Silakan hubungi pihak pondok untuk bantuan pemulihan akun.'},410);
-  if (!env.DB) return reply({ error: 'Database tidak tersedia' }, 503);
 
   try {
     for (let retry = 0; retry < 3; retry++) {
-      const row = await env.DB.prepare('SELECT revision,payload FROM pondok_state WHERE id=1').first<{ revision: number; payload: string }>();
+      const row = await readPondokState();
       if (!row) return reply({ error: 'Sistem belum disiapkan admin' }, 503);
       const state = JSON.parse(row.payload);
+      state.credentials ??= [];
+      state.sessions ??= [];
       let cookie = '';
       let mail: AccountMail|undefined;
       let result: Record<string, unknown> = { ok: true };
@@ -154,9 +157,7 @@ export async function POST(req: Request) {
           audit(state, credential.uid, 'Masuk ke SIM-PON');
         }
       }
-      const updated = await env.DB.prepare('UPDATE pondok_state SET payload=?,revision=revision+1 WHERE id=1 AND revision=?')
-        .bind(JSON.stringify(state), row.revision).run();
-      if(updated.meta.changes){
+      if (await writePondokState(state, row.revision)) {
         if(mail)try{await sendAccountMail(env,mail);}
         catch{
           if(body.action!=='forgot_password'&&body.action!=='resend_verification')

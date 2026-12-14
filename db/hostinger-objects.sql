@@ -1,0 +1,5 @@
+CREATE TABLE IF NOT EXISTS simpon_objects (
+  object_key VARCHAR(191) NOT NULL PRIMARY KEY,
+  contents LONGBLOB NOT NULL,
+  content_type VARCHAR(127)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;

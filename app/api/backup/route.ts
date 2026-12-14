@@ -1,4 +1,5 @@
-import { env } from 'cloudflare:workers';
+import { readPondokState } from '../../../db/pondok-state';
+import { hostingerRequest } from '../../../lib/hostinger-runtime';
 import { identity } from '../../../lib/access';
 import { getAccount } from '../../../lib/roles';
 
@@ -13,11 +14,10 @@ const collections = [
 
 export async function GET(request: Request) {
   try {
-    const row = await env.DB?.prepare('SELECT revision,payload FROM pondok_state WHERE id=1')
-      .first<{ revision: number; payload: string }>();
+    const row = await readPondokState();
     if (!row) return Response.json({ error: 'Database belum tersedia.' }, { status: 503, headers });
     const state = JSON.parse(row.payload);
-    const uid = await identity(request, state);
+    const uid = await identity(hostingerRequest(request), state);
     if (!uid || getAccount(state, uid)?.role !== 'Admin')
       return Response.json({ error: 'Akses admin diperlukan.' }, { status: 403, headers });
 
