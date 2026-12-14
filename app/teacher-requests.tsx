@@ -16,34 +16,32 @@ export function SubstituteActions({id,busy,mutate}:{id:string;busy:boolean;mutat
 function SubstitutePicker({teachers,label,value,onPick,disabled=false,name}:{
   teachers:{id:string;name:string}[]; label:string; value:string; onPick:(id:string)=>void; disabled?:boolean; name?:string;
 }) {
-  const [search,setSearch]=useState<string|null>(null);
-  const words=search?.trim().toLowerCase().split(/\s+/) || [];
-  const matches=search?.trim()?teachers.filter(t=>words.every(word=>t.name.toLowerCase().includes(word))):[];
-  function choose(id:string){onPick(id);setSearch(null);}
-  return <div className={name?'field full':'field'} style={{minWidth:0}}>
+  const [query,setQuery]=useState('');
+  const selected=teachers.find(t=>t.id===value);
+  const words=query.trim().toLowerCase().split(/\s+/);
+  const matches=teachers.filter(t=>words.every(word=>t.name.toLowerCase().includes(word)));
+  function choose(id:string){onPick(id);setQuery('');}
+  return <div className={name?'field full':'field'}>
     <label className="field">{label}
-      <select name={name} required value={value} disabled={disabled} onChange={e=>choose(e.target.value)}>
-        <option value="">{name?'Pilih pengajar pengganti':'Pilih pengajar'}</option>
-        {teachers.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}
-      </select>
-    </label>
-    <button type="button" className="btn" style={{alignSelf:'start'}} disabled={disabled||!teachers.length}
-      aria-expanded={search!==null} onClick={()=>setSearch(search===null?'':null)}>
-      {search===null?'Cari pengajar':'Tutup pencarian'}
-    </button>
-    {!disabled&&!teachers.length&&<small>Belum ada pengajar lain di data induk.</small>}
-    {search!==null&&<>
-      <input type="search" autoFocus aria-label="Cari nama pengajar" placeholder="Ketik nama pengajar…" value={search}
-        onChange={e=>setSearch(e.target.value)} onKeyDown={e=>{
-          if(e.key==='Enter'){e.preventDefault();if(matches.length===1)choose(matches[0].id);}
-          if(e.key==='Escape'){e.preventDefault();setSearch(null);}
+      <input type="search" autoComplete="off" required disabled={disabled}
+        placeholder="Cari nama pengajar…" value={selected?.name??query}
+        onFocus={e=>{if(selected)e.currentTarget.select();}}
+        onChange={e=>{onPick('');setQuery(e.target.value);}}
+        onKeyDown={e=>{
+          if(e.key==='Enter'){
+            e.preventDefault();
+            if(query.trim()&&matches.length===1)choose(matches[0].id);
+          }
+          if(e.key==='Escape'&&!selected){e.preventDefault();setQuery('');}
         }}/>
-      {search.trim()&&<div style={{display:'grid',gap:4,maxHeight:'13rem',overflowY:'auto'}}>
-        {!matches.length&&<small role="status">Nama pengajar tidak ditemukan.</small>}
-        {matches.map(t=><button type="button" className="btn" key={t.id} onClick={()=>choose(t.id)}
-          style={{whiteSpace:'normal',overflowWrap:'anywhere',justifyContent:'start',minHeight:44}}>{t.name}</button>)}
-      </div>}
-    </>}
+    </label>
+    {name&&<input type="hidden" name={name} value={selected?.id||''}/>}
+    {!disabled&&!teachers.length&&<small>Belum ada pengajar lain di data induk.</small>}
+    {!disabled&&query.trim()&&<div className="substitute-results">
+      {!matches.length&&<small role="status">Nama pengajar tidak ditemukan.</small>}
+      {matches.map(t=><button type="button" className="btn" key={t.id}
+        onClick={()=>choose(t.id)}>{t.name}</button>)}
+    </div>}
   </div>;
 }
 
@@ -89,7 +87,7 @@ export default function TeacherRequests({ data, admin, readOnly, busy, mutate, f
     </form>}
     <h3 className="sub-heading">Riwayat izin dan pengganti</h3>
     <SearchBox entries={entries} value={query} onChange={setQuery} label="Cari riwayat pengajuan"/>
-    <div className="table-scroll substitution-log"><table><thead><tr><th>Tanggal</th><th>Pengajuan</th><th>Status</th>{!readOnly&&<th>Tindakan</th>}</tr></thead><tbody>
+    <div className="table-scroll substitution-log" tabIndex={0} role="region" aria-label="Riwayat izin dan pengganti"><table><thead><tr><th>Tanggal</th><th>Pengajuan</th><th>Status</th>{!readOnly&&<th>Tindakan</th>}</tr></thead><tbody>
       {requests.map(r=><tr key={r.id} id={'teacher-request-'+r.id} className={focusId===r.id?'teacher-request-focused':undefined}>
         <td>{r.date}{r.submittedAt&&<><br/><small>Diajukan {new Date(r.submittedAt).toLocaleString('id-ID')}</small></>}</td>
         <td className="teacher-request-description"><b>{r.type}{r.substituteName?' · '+r.substituteName:''}</b><br/>
@@ -106,7 +104,7 @@ export default function TeacherRequests({ data, admin, readOnly, busy, mutate, f
           }}>
            <SubstitutePicker label="Calon pengganti baru" value={changeTo} onPick={setChangeTo}
             teachers={(data.substitutes||[]).filter((t:{id:string})=>t.id!==r.teacherId&&t.id!==r.substituteId)}/>
-           <div className="toolbar"><button className="btn primary" disabled={busy||!changeTo}>Simpan pengganti</button>
+           <div className="toolbar"><button className="btn primary" disabled={busy||!changeTo||!(data.substitutes||[]).some((t:{id:string})=>t.id===changeTo&&t.id!==r.teacherId&&t.id!==r.substituteId)}>Simpan pengganti</button>
             <button className="btn" type="button" onClick={()=>setChangeId('')}>Batal</button></div>
           </form>}
           {admin&&isAwaitingAdmin(r)&&<button type="button" className="btn primary" disabled={busy} onClick={()=>mutate({action:'teacher_request_review',id:r.id,status:'Disetujui'})}>Terima</button>}
