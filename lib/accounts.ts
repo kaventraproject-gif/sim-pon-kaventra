@@ -27,6 +27,12 @@ async function issueWali(state: any, uid: string, nis: string) {
   const temporary = await issueTemporary(state,uid,waliUsername(nis));
   return {...temporary,username:nis};
 }
+function editorId(account: any) {
+  if (account.id || !account.userId) return account.id;
+  if (account.role === 'PIC Keamanan') return 'security-' + account.userId;
+  if (account.role === 'Pengajar') return 'teacher-' + account.userId;
+  return account.id;
+}
 export function accountDirectory(state: any) {
   const people = [getAccount(state, state.owner), ...state.accounts.filter((a: any) => a.userId !== state.owner && !a.deletedAt)];
   return people.map((account: any) => {
@@ -34,7 +40,7 @@ export function accountDirectory(state: any) {
     const teacher = state.teachers.find((t: any) => t.id === account.teacherId);
     const student = account.role === 'Santri' && state.students.find((s: any) => s.id === account.studentIds?.[0]);
     return {
-      ...account, email:account.staffGmail||account.email || credential?.email || (credential?.username.includes('@')?credential.username:''),
+      ...account, id: editorId(account), email:account.staffGmail||account.email || credential?.email || (credential?.username.includes('@')?credential.username:''),
       emailConfigured:Boolean(account.email), emailVerifiedAt:account.emailVerifiedAt || '', lastLoginAt:credential?.lastLoginAt || '',
       status:account.registrationPending?'Pending':account.active===false||credential?.disabled?'Suspended':'Active',
       name: student?.name || teacher?.name || account.name,
@@ -64,7 +70,7 @@ export function archivedAccounts(state: any) {
     .map((account: any) => {
       const credential = state.credentials.find((row: any) => row.uid === account.userId);
       return {
-        id: account.id, name: account.name, role: account.role, deletedAt: account.deletedAt,
+        id: editorId(account), name: account.name, role: account.role, deletedAt: account.deletedAt,
         username: loginIdentity(state, account) || account.email || account.platformEmail ||
           credential?.username?.replace(/^wali\+/, '') || '',
       };
@@ -87,8 +93,10 @@ export async function updateAccount(state: any, actor: string, body: any, legacy
   }
   const id = legacy ? item.id : body.id;
   if (legacy && (typeof id !== 'string' || !id.trim() || id.length > 160)) throw Error('ID akun tidak valid.');
+  const targets = id ? state.accounts.filter((a: any) => !a.purgedAt && editorId(a) === id) : [];
+  if (targets.length > 1) throw Error('ID akun ganda. Periksa data akun.');
   if (body.action === 'account_purge') {
-    const archived = !legacy && state.accounts.find((account: any) => account.id === id && account.deletedAt && !account.purgedAt);
+    const archived = !legacy && targets[0]?.deletedAt && targets[0];
     if (!archived || archived.userId === state.owner || archived.userId === actor)
       throw Error('Akun terarsip tidak ditemukan atau dilindungi.');
     if (body.confirmation !== 'HAPUS') throw Error('Ketik HAPUS untuk mengonfirmasi.');
@@ -125,7 +133,7 @@ export async function updateAccount(state: any, actor: string, body: any, legacy
     return 'Hapus permanen akun ' + id;
   }
   if (body.action === 'account_restore') {
-    const archived = !legacy && state.accounts.find((account: any) => account.id === id && account.deletedAt && !account.purgedAt);
+    const archived = !legacy && targets[0]?.deletedAt && targets[0];
     if (!archived || archived.userId === state.owner || archived.userId === actor)
       throw Error('Akun terarsip tidak ditemukan atau dilindungi.');
     const same = (a: unknown, b: unknown) => typeof a === 'string' && a !== '' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
@@ -137,12 +145,14 @@ export async function updateAccount(state: any, actor: string, body: any, legacy
         (archived.role === 'Santri' && archived.studentIds?.[0] && account.studentIds?.includes(archived.studentIds[0])) ||
         (archived.role === 'PIC Keamanan' && same(archived.nik, account.nik))
       )))) throw Error('Identitas ini sudah dipakai akun lain. Periksa akun yang terdaftar sebelum memulihkan.');
+    archived.id = id;
     delete archived.deletedAt;
     archived.active = false;
     revokeSessions(state, archived.userId);
     return 'Pulihkan akun ' + id;
   }
-  const existing = state.accounts.find((a: any) => a.id === id && !a.deletedAt);
+  const existing = targets[0]?.deletedAt ? undefined : targets[0];
+  if (existing && !existing.id) existing.id = id;
   if (legacy && !existing && state.accounts.some((a: any) => a.id === id)) throw Error('ID akun telah diarsipkan.');
   if (body.action === 'account_reset' || body.action === 'account_status' || body.action === 'account_delete') {
     if (!existing) throw Error('Akun tidak ditemukan.');
@@ -162,7 +172,7 @@ export async function updateAccount(state: any, actor: string, body: any, legacy
       if(existing.staffGmail&&credential?.username){
         return {action:'Reset password staf '+id,temporary:await issueTemporary(state,existing.userId,credential.username)};
       }
-      if(existing.role==='Pengajar'&&credential?.username&&!body.password){
+      if((existing.role==='PIC Keamanan'||(existing.role==='Pengajar'&&!body.password))&&credential?.username){
         const temporary=await issueTemporary(state,existing.userId,credential.username);
         const identifier=loginIdentity(state,existing);
         if(credential.username.startsWith('user-')&&identifier)temporary.username=identifier;
@@ -248,6 +258,9 @@ export async function updateAccount(state: any, actor: string, body: any, legacy
   if (nik && !/^[a-z0-9_.-]{3,100}$/i.test(nik)) throw Error('NIK keamanan tidak valid.');
   if (nik && state.accounts.some((a: any) => a !== existing && !a.deletedAt && a.role === role && a.nik?.toLowerCase() === nik.toLowerCase()))
     throw Error('NIK keamanan sudah digunakan.');
+  if (nik && (state.credentials.some((c:any)=>c.uid!==userId && c.username?.toLowerCase()===nik.toLowerCase()) ||
+      state.securityStaff?.some((r:any)=>r!==security && r.nick?.toLowerCase()===nik.toLowerCase())))
+    throw Error('NIK bentrok dengan username lain.');
   const guardianNik=role==='Orang Tua'?trimmed(item.guardianNik??existing?.guardianNik??'',16):'';
   const guardianBirth=role==='Orang Tua'?trimmed(item.guardianBirth??existing?.guardianBirth??'',10):'';
   if(guardianNik||guardianBirth||(role==='Orang Tua'&&existing?.guardianNik)){
@@ -264,7 +277,7 @@ export async function updateAccount(state: any, actor: string, body: any, legacy
       (entry.username===staffGmail||entry.email===staffGmail))||state.accounts.some((entry:typeof existing)=>entry&&entry!==existing&&!entry.deletedAt&&
       (entry.email===staffGmail||entry.staffGmail===staffGmail)))throw Error('Gmail sudah digunakan akun lain.');
   }
-  const suppliedNickname=security?item.securityNickname:item.teacherNickname;
+  const suppliedNickname=role==='PIC Keamanan'?(item.securityNickname||item.staffUsername):item.teacherNickname;
   const nickname=(typeof suppliedNickname==='string'&&suppliedNickname.trim())||security?.nick||'';
   if(existing?.studentGuardianLogin && (role !== 'Orang Tua' || studentIds.length !== 1 ||
       studentIds[0] !== existing.studentIds?.[0] || guardianNik !== (existing.guardianNik || '')))
@@ -286,7 +299,7 @@ export async function updateAccount(state: any, actor: string, body: any, legacy
     if(!/^[a-z0-9_.-]{3,100}$/.test(username)||username.startsWith('user-'))throw Error('Masukkan username staf yang valid.');
     if(state.teachers.some((entry:{id:string;nip?:string})=>entry.id!==teacher?.id&&entry.nip?.toLowerCase()===username)||
       state.accounts.some((entry:typeof existing)=>entry&&entry!==existing&&!entry.deletedAt&&entry.nik?.toLowerCase()===username)||
-      (security&&state.securityStaff?.some((entry:import('./security-directory').SecurityStaff)=>entry.id!==security.id&&
+      (role==='PIC Keamanan'&&state.securityStaff?.some((entry:import('./security-directory').SecurityStaff)=>entry.id!==security?.id&&
        (entry.nick===username||entry.nik.toLowerCase()===username))))throw Error('Username bentrok dengan identitas staf lain.');
     const credential=state.credentials.find((entry:{uid:string})=>entry.uid===userId);
     if(!credential?.hash)temporary=await issueTemporary(state,userId,username);
@@ -294,13 +307,13 @@ export async function updateAccount(state: any, actor: string, body: any, legacy
     const current=state.credentials.find((entry:{uid:string})=>entry.uid===userId);
     if(current)current.email=staffGmail;
     if(security)security.nick=username;
-  } else if (!legacy && ((role==='Pengajar'&&typeof nickname==='string'&&nickname.trim())||security)) {
+  } else if (!legacy && ((['Pengajar','PIC Keamanan'].includes(role)&&nickname)||security)) {
     if (existing?.registrationPending) throw Error('Selesaikan aktivasi akun terlebih dahulu.');
     const username = normalizeUsername(nickname);
     if (!/^[a-z0-9_.-]{3,100}$/.test(username)||username.startsWith('user-')) throw Error('NICK tidak valid.');
     if (role==='Pengajar' && state.teachers.some((other: {id:string;nip?:string}) => other.id !== teacher?.id && other.nip?.trim().toLowerCase() === username))
       throw Error('Username bentrok dengan NIP pengajar lain.');
-    if(security&&(state.securityStaff?.some((entry:import('./security-directory').SecurityStaff)=>entry.id!==security.id&&
+    if(role==='PIC Keamanan'&&(state.securityStaff?.some((entry:import('./security-directory').SecurityStaff)=>entry.id!==security?.id&&
       (entry.nick===username||entry.nik.toLowerCase()===username))||
       state.accounts.some((entry:typeof existing)=>entry&&entry!==existing&&!entry.deletedAt&&entry.role==='PIC Keamanan'&&entry.nik?.toLowerCase()===username)))
       throw Error('NICK bentrok dengan identitas keamanan lain.');

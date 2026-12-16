@@ -277,7 +277,7 @@ export default function AccountManager({ data, busy, mutate, user, refresh, init
            <label className="field">Gmail terdaftar<input name="staffGmail" type="email" pattern="[^@]+@gmail\.com" maxLength={100}
             required={!draft.id} defaultValue={draft.staffGmail||(draft.email?.endsWith('@gmail.com')?draft.email:'')}/></label>
            {(draft.role==='Admin'||(draft.role==='PIC Keamanan'&&!securityRecord))&&<label className="field">Username<input name="staffUsername"
-            autoComplete="off" minLength={3} maxLength={100} required={!draft.id||Boolean(draft.staffGmail)}
+            autoComplete="off" minLength={3} maxLength={100} required={!draft.id||Boolean(draft.staffGmail)||(draft.role==='PIC Keamanan'&&!draft.username)}
             defaultValue={draft.username.includes('@')||draft.username.startsWith('user-')?'':draft.username}/></label>}
           </>}
           {draft.platformRequestId ? <p className="field">Pengguna akan masuk melalui akun ChatGPT yang ditautkan.</p> : draft.role==='Pengajar' ? <>
@@ -286,7 +286,8 @@ export default function AccountManager({ data, busy, mutate, user, refresh, init
            {draft.id&&draft.login==='Password'&&<button type="button" className="btn" onClick={()=>setEditor({mode:'reset',account:draft})}>Reset password</button>}
            </> :
            draft.role==='PIC Keamanan' ? <><label className="field">NIK keamanan<input required={!draft.id||draft.registrationPending} readOnly={Boolean(securityRecord)} maxLength={100} value={draft.nik||''} onChange={e=>change({nik:e.target.value})}/></label>
-           {securityRecord&&<label className="field">Username (NICK)<input name="securityNickname" required minLength={3} maxLength={100} defaultValue={securityRecord.nick}/></label>}
+           {securityRecord&&<label className="field">Username (NICK)<input name="securityNickname" required minLength={3} maxLength={100} defaultValue={securityRecord.nick||(!draft.username.startsWith('user-')&&!draft.username.includes('@')?draft.username:'')}/></label>}
+           <p className="field">Petugas dapat masuk dengan NICK atau NIK keamanan yang terdaftar. Untuk akun tanpa password, simpan NICK unik lalu salin password sementara yang muncul.</p>
            {draft.id&&draft.login==='Password'&&<button type="button" className="btn" onClick={()=>setEditor({mode:'reset',account:draft})}>Reset password</button>}</> :
            draft.role==='Orang Tua' ? <>
             <label className="field">NIK orang tua / wali<input name="guardianNik" inputMode="numeric" pattern="[0-9]{16}" maxLength={16}
@@ -314,8 +315,9 @@ export default function AccountManager({ data, busy, mutate, user, refresh, init
             <input name="confirmation" required pattern="HAPUS" autoComplete="off" autoFocus/>
           </label>}
           {editor.mode==='reset' && draft.role==='Orang Tua' && <p className="full">Pastikan identitas wali sudah diverifikasi. Sistem membuat password sementara yang berlaku 72 jam dan wajib diganti pada login pertama.</p>}
+          {editor.mode==='reset'&&draft.role==='PIC Keamanan'&&<p className="full">Petugas wajib mengganti password sementara saat pertama masuk. Berikan hanya kepada petugas yang sudah diverifikasi.</p>}
           {editor.mode==='reset'&&draft.role==='Pengajar'&&<p className="full">Sistem membuat password sementara. Pengajar wajib menggantinya ketika masuk.</p>}
-          {editor.mode === 'reset' && !['Orang Tua','Pengajar'].includes(draft.role) && !draft.emailVerifiedAt && !draft.staffGmail && (draft.role==='Santri'||!draft.username.includes('@')) && <label className="field full">Password baru<input autoFocus name="password" type="password" autoComplete="new-password" minLength={10} required/></label>}
+          {editor.mode === 'reset' && !['Orang Tua','Pengajar','PIC Keamanan'].includes(draft.role) && !draft.emailVerifiedAt && !draft.staffGmail && (draft.role==='Santri'||!draft.username.includes('@')) && <label className="field full">Password baru<input autoFocus name="password" type="password" autoComplete="new-password" minLength={10} required/></label>}
           <p className="full muted">{editor.mode === 'delete' ? 'Akun akan diarsipkan dan akses masuknya dicabut. Data induk tetap tersimpan.' : editor.mode === 'purge' ? 'Login lama akan dicabut dan akun ini tidak bisa dipulihkan. Pengguna dapat mendaftar ulang dengan identitas yang sama. Data induk dan riwayat kegiatan tetap tersimpan.' : editor.mode === 'restore' ? 'Akun kembali ke daftar pengguna. Akses masuk tetap nonaktif sampai admin mengaktifkannya.' : editor.mode === 'status' && !draft.active ? 'Pengguna dapat kembali masuk setelah akun aktif.' : 'Sesi pengguna yang sedang terbuka akan dicabut.'}</p>
         </>}
         <div className="modal-actions full"><button type="button" className="btn" disabled={busy} onClick={() => setEditor(null)}>Batal</button><button disabled={busy} className={'btn ' + ((editor.mode === 'delete' || editor.mode === 'purge') ? 'danger' : 'primary')}>{busy ? 'Memproses…' : editor.mode === 'save' ? 'Simpan akun' : editor.mode === 'restore' ? 'Pulihkan akun' : editor.mode === 'purge' ? 'Hapus permanen' : 'Konfirmasi'}</button></div>
