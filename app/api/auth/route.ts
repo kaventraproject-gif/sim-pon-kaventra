@@ -133,12 +133,16 @@ export async function POST(req: Request) {
           if (req.headers.get('x-simpon-public') === '1' && role === 'Admin') {
             return reply({ error: 'Admin harus masuk melalui alamat admin terlindungi' }, 403);
           }
-          if (credential.temporaryUntil) {
+          const migratedGuardian = provisioned && 'migratedGuardian' in provisioned;
+          if (credential.temporaryUntil || migratedGuardian) {
             if (body.newPassword === undefined) return reply({ passwordChangeRequired: true });
-            if (typeof body.newPassword !== 'string' || body.newPassword === body.password)
+            if (typeof body.newPassword !== 'string' || body.newPassword === body.password || body.newPassword === password)
               return reply({ error: 'Gunakan password baru yang berbeda.' }, 400);
-            try { await setCredential(state, credential.uid, credential.username, body.newPassword); }
+            try { credential = await setCredential(state, credential.uid, credential.username, body.newPassword); }
             catch (error) { return reply({ error: (error as Error).message }, 400); }
+            if (migratedGuardian) {
+              getAccount(state, credential.uid).studentBirthPassword = false;
+            }
             audit(state, credential.uid, 'Ganti password sementara');
           }
           if (legacy) {

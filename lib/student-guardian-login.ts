@@ -5,6 +5,7 @@ import { validDate } from './operations';
 type GuardianStudent = { id: string; name: string; nik?: string; birth?: string; guardian?: string; officialNisp?:string };
 type GuardianAccount = {
   id: string; userId: string; role: string; studentIds?: string[]; deletedAt?: string;
+  active?: boolean; name?: string; registrationPending?: boolean; purgedAt?: string;
   studentGuardianLogin?: boolean; studentBirthPassword?: boolean;
 };
 type GuardianState = {
@@ -91,9 +92,25 @@ export function isOldGuardianNik(state: GuardianState, uid: string, input: strin
 export async function provisionGuardianLogin(state: GuardianState, username: string, password: string) {
   if (!/^[a-z0-9_.-]{3,95}$/.test(username) || !/^\d{8}$/.test(password)) return undefined;
   const matches = state.students.filter(student => studentNisp(student).toLowerCase() === username);
-  if (matches.length !== 1 || related(state, matches[0]).length ||
-      state.credentials.some(credential => credential.username === waliUsername(username)) ||
-      !birthday(matches[0]) || birthday(matches[0]) !== formatGuardianBirthPassword(password)) return undefined;
+  if (matches.length !== 1) return undefined;
+  const student = matches[0];
+  const login = waliUsername(username);
+  if (!birthday(student) || birthday(student) !== formatGuardianBirthPassword(password) ||
+      state.credentials.some(entry => entry.username === login || entry.email === login)) return undefined;
+
+  const guardians = related(state, student);
+  if (guardians.length) {
+    // The Hostinger import stored the original login in name and omitted the local account id.
+    const account = singleGuardian(guardians);
+    if (!account || account.id || !account.userId?.startsWith('wali-santri:') ||
+        account.active !== true || account.registrationPending || account.purgedAt ||
+        account.name?.toLowerCase() !== login || account.userId === state.owner ||
+        state.accounts.filter(row => row.userId === account.userId).length !== 1 ||
+        state.credentials.some(entry => entry.uid === account.userId)) return undefined;
+    const credential = await saveGuardianLogin(state, student, '', '');
+    account.id = crypto.randomUUID();
+    return { ...credential, migratedGuardian: true };
+  }
   return saveGuardianLogin(state, matches[0], '', '');
 }
 
